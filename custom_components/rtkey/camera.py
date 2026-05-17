@@ -36,7 +36,7 @@ class RTKeyCamera(Camera):
         self.camera_id = camera_info["id"]
         self.device_name = cameras_api.build_device_name(camera_info["title"])
         self.entity_id = (
-            DOMAIN
+            "camera"
             + "."
             + re.sub("[^a-zA-z0-9]+", "_", self.device_name).rstrip("_").lower()
         )
