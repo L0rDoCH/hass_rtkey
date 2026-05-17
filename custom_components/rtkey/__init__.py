@@ -64,6 +64,8 @@ class RTKeyCamerasApi:
         self.cached_camera_images = {}
         self.cached_intercoms_info = None
         self.cached_intercoms_info_timestamp = None
+        self.cached_barriers_info = None
+        self.cached_barriers_info_timestamp = None
         self.camera_image_locks = {}
         self.camera_image_tasks = {}
         self.camera_image_refresh_interval = config_entry.options[
@@ -73,7 +75,7 @@ class RTKeyCamerasApi:
     async def get_cameras_info(self) -> dict:
         async with self.lock:
             if self.cached_cameras_info:
-                _LOGGER.info("Using cached cameras info")
+                #_LOGGER.info("Using cached cameras info")
                 return self.cached_cameras_info
 
             r = await self.hass.async_add_executor_job(
@@ -84,8 +86,8 @@ class RTKeyCamerasApi:
                     allow_redirects=True,
                 )
             )
-            _LOGGER.info(r)
-            _LOGGER.info(r.content)
+            #_LOGGER.info(r)
+            #_LOGGER.info(r.content)
 
             self.cached_cameras_info = json.loads(r.content)
             self.cached_cameras_info_timestamp = int(time.time())
@@ -143,7 +145,7 @@ class RTKeyCamerasApi:
                 _LOGGER.info("Using cached image for camera %s", camera_id)
                 return self.cached_camera_images[camera_id]
 
-            size = "large"
+            size = "medium"
             url = camera_info["screenshot_url_template"].format(
                 timestamp=now, size=size, cdn_token=camera_info["screenshot_token"]
             )
@@ -157,6 +159,7 @@ class RTKeyCamerasApi:
                 )
             )
             _LOGGER.info(r)
+            _LOGGER.info(url)
 
             self.cached_camera_images[camera_id] = r.content
             self.camera_image_tasks[camera_id] = asyncio.create_task(
@@ -218,6 +221,28 @@ class RTKeyCamerasApi:
             self.cached_intercoms_info_timestamp = int(time.time())
 
             return self.cached_intercoms_info
+
+    async def get_barriers_info(self) -> dict:
+        async with self.lock:
+            if self.cached_barriers_info:
+                _LOGGER.info("Using cached barriers info")
+                return self.cached_barriers_info
+
+            r = await self.hass.async_add_executor_job(
+                functools.partial(
+                    requests.get,
+                    "https://household.key.rt.ru/api/v2/app/devices/barrier",
+                    headers={"Authorization": f"Bearer {self.token}"},
+                    allow_redirects=True,
+                )
+            )
+            _LOGGER.info(r)
+            _LOGGER.info(r.content)
+
+            self.cached_barriers_info = json.loads(r.content)
+            self.cached_barriers_info_timestamp = int(time.time())
+
+            return self.cached_barriers_info
 
     async def open_intercom(self, intercom_id) -> None:
         async with self.lock:
