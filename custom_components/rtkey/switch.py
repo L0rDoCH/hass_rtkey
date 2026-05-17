@@ -61,7 +61,7 @@ class RTKeySwitchEntity(SwitchEntity):
                 device_info["name_by_company"]
             )
         self.entity_id = (
-            DOMAIN
+            "switch"
             + "."
             + re.sub("[^a-zA-z0-9]+", "_", self.device_name).rstrip("_").lower()
         )
