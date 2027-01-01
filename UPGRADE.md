@@ -24,7 +24,7 @@ Entity registry migration runs automatically at platform setup:
   opening is never automatically retried and POST redirects are disallowed.
   A timeout after sending an open command is an unknown outcome, not proof the
   physical actuator did not move.
-* Only verified image bytes are cached. Camera preview requests use the
+* Only verified image bytes are cached, and expired images are released. Camera preview requests use the
   large screenshot size, as supported by existing installations.
 * This integration no longer writes tokens, response bodies, or signed URLs
   to its logger. Previously retained HA logs may still contain credentials;

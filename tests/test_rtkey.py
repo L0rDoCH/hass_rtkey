@@ -29,6 +29,12 @@ from custom_components.rtkey.switch import RTKeySwitchEntity
 
 
 class FakeHass:
+    def __init__(self):
+        # ImageEntity creates HA's shared HTTP client on current Core. The
+        # mocked event bus is needed for its shutdown callback registration.
+        self.data = {}
+        self.bus = Mock()
+
     async def async_add_executor_job(self, func, *args):
         return func(*args)
 
@@ -79,6 +85,8 @@ class APITests(unittest.IsolatedAsyncioTestCase):
             json_response({"data": {"success": False}}),
             json_response({"status": "failed"}),
             json_response({"code": 403}),
+            json_response("error"),
+            json_response([{"success": False}]),
             response(body=b"<html>not an API response</html>"),
         ):
             with self.subTest(status=result.status_code, body=result.content):
@@ -124,6 +132,26 @@ class APITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(get.call_count, 1)
             self.assertEqual(get.call_args.kwargs["timeout"], REQUEST_TIMEOUT)
             self.assertIn("/large/", get.call_args.args[0])
+
+    async def test_cached_image_expiration_does_not_remove_new_cache_or_leak_after_unload(self):
+        token = {
+            "screenshot_url_template": "https://example.invalid/{size}/{timestamp}/{cdn_token}",
+            "screenshot_token": "private-token", "user_token": "private-user-token",
+        }
+        good = jpeg_bytes()
+        with (
+            patch.object(self.api, "_camera_with_token", AsyncMock(return_value=token)),
+            patch("requests.get", return_value=response(body=good, content_type="image/jpeg")),
+        ):
+            await self.api.get_camera_image("cid")
+        cached = self.api.cached_camera_images["cid"]
+        timer = self.api.camera_image_expirations["cid"]
+        self.api._expire_camera_image("cid", (0, b"old"))
+        self.assertIs(self.api.cached_camera_images["cid"], cached)
+        self.api.close()
+        self.assertTrue(timer.cancelled())
+        self.assertFalse(self.api.cached_camera_images)
+        self.assertFalse(self.api.camera_image_expirations)
 
     async def test_invalid_inventory_is_not_cached_and_duplicate_remote_ids_are_deduplicated(self):
         with patch("requests.get", return_value=json_response({"success": False})):

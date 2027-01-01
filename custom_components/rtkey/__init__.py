@@ -9,13 +9,13 @@ from urllib.parse import urlparse
 
 import jwt
 import requests
-import voluptuous as vol
 from PIL import Image, UnidentifiedImageError
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from transliterate import translit
+import voluptuous as vol
 
 DOMAIN = "rtkey"
 
@@ -148,6 +148,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
 async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
     res = await hass.config_entries.async_unload_platforms(config_entry, PLATFORMS)
     if res:
+        hass.data[config_entry.entry_id]["cameras_api"].close()
         del hass.data[config_entry.entry_id]
     return res
 
@@ -162,6 +163,8 @@ class RTKeyCamerasApi:
         self.cached_cameras_info_timestamp = None
         self.camera_inventory_failed_at = None
         self.cached_camera_images = {}
+        self.camera_image_expirations = {}
+        self.closed = False
         self.cached_intercoms_info = None
         self.cached_barriers_info = None
         self.camera_image_locks = {}
@@ -264,10 +267,15 @@ class RTKeyCamerasApi:
         # One request per camera during a cache interval, even if both entities
         # (camera and image) request the same image simultaneously.
         async with self.camera_image_locks.setdefault(camera_id, asyncio.Lock()):
+            if self.closed:
+                return None
             cached = self.cached_camera_images.get(camera_id)
             if cached and time.monotonic() < cached[0]:
                 return cached[1]
             self.cached_camera_images.pop(camera_id, None)
+            old_expiration = self.camera_image_expirations.pop(camera_id, None)
+            if old_expiration is not None:
+                old_expiration.cancel()
 
             try:
                 camera = await self._camera_with_token(camera_id, "screenshot_token")
@@ -289,10 +297,29 @@ class RTKeyCamerasApi:
                 _LOGGER.debug("RT Key camera returned no valid image")
                 return None
 
-            self.cached_camera_images[camera_id] = (
-                time.monotonic() + self.camera_image_refresh_interval, image
-            )
+            if not self.closed:
+                cached = (time.monotonic() + self.camera_image_refresh_interval, image)
+                self.cached_camera_images[camera_id] = cached
+                self.camera_image_expirations[camera_id] = (
+                    asyncio.get_running_loop().call_later(
+                        self.camera_image_refresh_interval,
+                        self._expire_camera_image, camera_id, cached,
+                    )
+                )
             return image
+
+    def _expire_camera_image(self, camera_id, cached):
+        # A previous timer must not remove a newer image.
+        if self.cached_camera_images.get(camera_id) is cached:
+            self.cached_camera_images.pop(camera_id, None)
+            self.camera_image_expirations.pop(camera_id, None)
+
+    def close(self):
+        self.closed = True
+        for timer in self.camera_image_expirations.values():
+            timer.cancel()
+        self.camera_image_expirations.clear()
+        self.cached_camera_images.clear()
 
     async def get_camera_stream_url(self, camera_id: str) -> str | None:
         try:
@@ -360,4 +387,8 @@ class RTKeyCamerasApi:
             )
             if response.content:
                 # A non-empty body must be valid JSON and must not report failure.
-                _json_payload(response)
+                payload = _json_payload(response)
+                if payload is not None and payload is not True and not isinstance(payload, dict):
+                    # An unexpected scalar or list is not proof of acceptance.
+                    # Surface the unknown outcome without retrying the command.
+                    raise RTKeyAPIError("RT Key returned an unrecognized open response")
