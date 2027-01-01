@@ -19,7 +19,7 @@ import voluptuous as vol
 
 DOMAIN = "rtkey"
 
-PLATFORMS: list[Platform] = [Platform.IMAGE, Platform.CAMERA, Platform.SWITCH]
+PLATFORMS: list[Platform] = [Platform.IMAGE, Platform.CAMERA, Platform.SWITCH, Platform.SENSOR]
 
 CONF_NAME = "name"
 CONF_TOKEN = "token"
@@ -172,14 +172,22 @@ class RTKeyCamerasApi:
             1, int(config_entry.options.get(CONF_CAMERA_IMAGE_REFRESH_INTERVAL, 2))
         )
 
-    async def _request(self, method, url, *, headers, allow_redirects=True):
+    async def _request(
+        self, method, url, *, headers, allow_redirects=True, params=None, json_body=None
+    ):
         """One bounded HTTP request. Never expose URLs, headers or response bodies."""
         request = requests.get if method == "GET" else requests.post
+        kwargs = {}
+        if params is not None:
+            kwargs["params"] = params
+        if json_body is not None:
+            kwargs["json"] = json_body
         try:
             response = await self.hass.async_add_executor_job(
                 functools.partial(
                     request, url, headers=headers,
                     allow_redirects=allow_redirects, timeout=REQUEST_TIMEOUT,
+                    **kwargs,
                 )
             )
         except requests.exceptions.RequestException:

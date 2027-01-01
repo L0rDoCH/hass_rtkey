@@ -336,6 +336,10 @@ class IntegrationSetupTests(unittest.IsolatedAsyncioTestCase):
             modules = {"camera": camera, "image": image, "switch": switch}
             for platform in platforms:
                 name = str(platform.value)
+                # The independent metering platform is exercised in
+                # test_water.py, including first-refresh API failure.
+                if name == "sensor":
+                    continue
                 await modules[name].async_setup_entry(
                     hass, config_entry, lambda entities, name=name: discovered.update(
                         {name: entities}

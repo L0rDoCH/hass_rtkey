@@ -3,7 +3,7 @@
     "name": "rtkey",
     "documentation": "https://github.com/L0rDoCH/hass_rtkey",
     "iot_class": "cloud_polling",
-    "version": "0.0.2",
+    "version": "0.0.3",
     "requirements": [
         "transliterate",
         "pyjwt",
