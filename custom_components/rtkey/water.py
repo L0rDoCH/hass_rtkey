@@ -33,6 +33,19 @@ def _identifier(value):
     return result or None
 
 
+def _device_identifier(value):
+    """RT Key report schema defines deviceIds as positive int32 values."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        if not value.isascii() or not value.isdigit() or len(value) > 10:
+            return None
+        value = int(value)
+    if not isinstance(value, int) or not 1 <= value <= 2_147_483_647:
+        return None
+    return str(value)
+
+
 def _list(obj, field):
     values = _field(obj, field)
     if not isinstance(values, list):
@@ -43,7 +56,9 @@ def _list(obj, field):
 def authorized_rooms(payload):
     """Return exact FIAS/room pairs from the authenticated user's profile only."""
     data = _field(payload, "data")
-    profile = _field(data, "profile")
+    # The official frontend transforms the response's data directly into
+    # profile. Also accept the nested profile envelope used by some clients.
+    profile = data if isinstance(data, dict) and "buildings" in data else _field(data, "profile")
     if not isinstance(profile, dict):
         raise RTKeyAPIError("RT Key returned an invalid user profile")
     rooms = set()
@@ -124,9 +139,9 @@ def parse_meters(response):
     meters = {}
     conflicts = set()
     for item in _device_list_items(response):
-        device_id = _identifier(_field(item, "id"))
+        device_id = _device_identifier(_field(item, "id"))
         if not device_id:
-            raise RTKeyAPIError("RT Key returned a metering device without an ID")
+            raise RTKeyAPIError("RT Key returned an invalid metering device ID")
         status = _field(item, "statusType", "status_type")
         kind = _field(item, "type")
         if (status is not None and status != "ACTIVE") or (
@@ -188,7 +203,7 @@ def parse_report(payload, meters):
     metric_conflicts = set()
     value_conflicts = set()
     for item in devices:
-        device_id = _identifier(_field(item, "deviceId", "device_id"))
+        device_id = _device_identifier(_field(item, "deviceId", "device_id"))
         metric_type = _field(item, "metricType", "metric_type")
         meter = meters.get(device_id)
         if not meter or not isinstance(metric_type, str) or metric_type not in WATER_TYPES:
@@ -277,7 +292,7 @@ class WaterMeterClient:
             "POST", REPORT_URL, headers=headers, allow_redirects=False,
             json_body={
                 "dateAt": date_at.isoformat(),
-                "deviceIds": sorted(meters),
+                "deviceIds": sorted(int(device_id) for device_id in meters),
                 "metricTypes": [],
             },
         )

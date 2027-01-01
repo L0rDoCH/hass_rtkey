@@ -45,10 +45,10 @@ def profile(*rooms):
         {"fiasId": fias, "entrances": [{"floors": [{"flats": [{"name": room}]}]}]}
         for fias, room in rooms
     ]
-    return {"data": {"profile": {"buildings": buildings}}}
+    return {"data": {"buildings": buildings}}
 
 
-def meter_item(device_id="meter-1", *, indicator="indicator-1", unit="M3", **kwargs):
+def meter_item(device_id=1001, *, indicator="indicator-1", unit="M3", **kwargs):
     return {"result": {"data": {
         "id": device_id, "serialNumber": "SYNTHETIC-SERIAL",
         "model": "Mock meter",
@@ -58,7 +58,7 @@ def meter_item(device_id="meter-1", *, indicator="indicator-1", unit="M3", **kwa
 
 
 def report_row(
-    device_id="meter-1", indicator="indicator-1", kind="COLD_WATER",
+    device_id=1001, indicator="indicator-1", kind="COLD_WATER",
     value=42.3754, time="2026-03-15",
 ):
     return {"deviceId": device_id, "metricType": kind,
@@ -80,15 +80,17 @@ class MeterParserTests(unittest.TestCase):
         value = profile(("fias-a", "101"), ("fias-b", "203"), ("fias-a", "101"),
                         ("", "should-not-use"), ("fias-c", ""))
         self.assertEqual(authorized_rooms(value), [("fias-a", "101"), ("fias-b", "203")])
-        value["data"]["profile"]["buildings"][0]["fias_id"] = (
-            value["data"]["profile"]["buildings"][0].pop("fiasId")
+        value["data"]["buildings"][0]["fias_id"] = (
+            value["data"]["buildings"][0].pop("fiasId")
         )
         self.assertEqual(authorized_rooms(value), [("fias-a", "101"), ("fias-b", "203")])
+        self.assertEqual(authorized_rooms({"data": {"profile": value["data"]}}),
+                         [("fias-a", "101"), ("fias-b", "203")])
 
     def test_json_array_pretty_array_and_ndjson_stream_with_result_data(self):
         one = meter_item()
-        two = meter_item("meter-2", indicator="indicator-2")
-        non_volume = meter_item("electric", unit="KWH")
+        two = meter_item("1002", indicator="indicator-2")
+        non_volume = meter_item("1003", unit="KWH")
         payload = [one, two, non_volume]
         for body in (
             json.dumps(payload).encode(),
@@ -97,13 +99,18 @@ class MeterParserTests(unittest.TestCase):
         ):
             with self.subTest(body=body):
                 meters = parse_meters(response(content=body))
-                self.assertEqual(set(meters), {"meter-1", "meter-2"})
-                self.assertEqual(meters["meter-1"].indicators, frozenset({"indicator-1"}))
+                self.assertEqual(set(meters), {"1001", "1002"})
+                self.assertEqual(meters["1001"].indicators, frozenset({"indicator-1"}))
 
     def test_malformed_stream_and_nested_error_never_silently_discover_unscoped_meters(self):
         for result in (
             [{"result": {"error": "access denied"}}],
             [{"data": {"id": "unscoped"}}],
+            [meter_item("not-an-int")],
+            [meter_item(-1)],
+            [meter_item(True)],
+            [meter_item(2_147_483_648)],
+            [meter_item("1234567890123456789012345")],
             [meter_item(), "bad row"],
             [meter_item(), meter_item(indicator="different-indicator")],
         ):
@@ -113,30 +120,30 @@ class MeterParserTests(unittest.TestCase):
             parse_meters(response(content=b"{bad json"))
 
     def test_report_only_reads_authorized_m3_indicators_and_water_metric_types(self):
-        meters = {"meter-1": Meter("meter-1", "serial", "model", frozenset({"indicator-1"}))}
+        meters = {"1001": Meter("1001", "serial", "model", frozenset({"indicator-1"}))}
         rows = [
             report_row(value=140.0, time="2026-03-14"),
             report_row(value=42.3754),
-            report_row(device_id="not-discovered", value=999),
+            report_row(device_id="9999", value=999),
             report_row(indicator="unknown", value=999),
             report_row(kind="ELECTRICITY", value=999),
         ]
         result = parse_report({"data": {"devices": rows}}, meters)
-        self.assertEqual(set(result), {("meter-1", "indicator-1")})
-        self.assertAlmostEqual(result[("meter-1", "indicator-1")].value, 42.3754)
-        self.assertEqual(result[("meter-1", "indicator-1")].synced_at, "2026-03-15")
+        self.assertEqual(set(result), {("1001", "indicator-1")})
+        self.assertAlmostEqual(result[("1001", "indicator-1")].value, 42.3754)
+        self.assertEqual(result[("1001", "indicator-1")].synced_at, "2026-03-15")
 
     def test_missing_bad_and_conflicting_readings_are_not_zero(self):
-        meters = {"meter-1": Meter("meter-1", None, None, frozenset({"indicator-1"}))}
+        meters = {"1001": Meter("1001", None, None, frozenset({"indicator-1"}))}
         for value in (None, True, float("nan"), float("inf"), -1, "invalid"):
             result = parse_report({"data": {"devices": [report_row(value=value)]}}, meters)
-            self.assertIsNone(result[("meter-1", "indicator-1")].value)
-            self.assertIsNone(result[("meter-1", "indicator-1")].synced_at)
+            self.assertIsNone(result[("1001", "indicator-1")].value)
+            self.assertIsNone(result[("1001", "indicator-1")].synced_at)
         empty = dict(report_row(), values=[])
         result = parse_report({"data": {"devices": [empty]}}, meters)
-        self.assertIsNone(result[("meter-1", "indicator-1")].value)
+        self.assertIsNone(result[("1001", "indicator-1")].value)
         result = parse_report({"data": {"devices": [report_row(value=0.0)]}}, meters)
-        self.assertEqual(result[("meter-1", "indicator-1")].value, 0.0)
+        self.assertEqual(result[("1001", "indicator-1")].value, 0.0)
         self.assertFalse(parse_report({"data": {"devices": [
             report_row(value=100), report_row(value=101),
         ]}}, meters))
@@ -146,7 +153,7 @@ class MeterParserTests(unittest.TestCase):
             report_row(value=101, time="2026-03-14"),
             report_row(value=102),
         ]}}, meters)
-        self.assertEqual(result[("meter-1", "indicator-1")].value, 102)
+        self.assertEqual(result[("1001", "indicator-1")].value, 102)
 
 
 class WaterClientTests(unittest.IsolatedAsyncioTestCase):
@@ -159,11 +166,11 @@ class WaterClientTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("requests.get", side_effect=[
                 response(p),
-                response([meter_item(), meter_item("electric", unit="KWH")]),
-                response([meter_item(), meter_item("meter-2", indicator="indicator-2")]),
+                response([meter_item(), meter_item("1003", unit="KWH")]),
+                response([meter_item(), meter_item("1002", indicator="indicator-2")]),
             ]) as get,
             patch("requests.post", return_value=response({"data": {"devices": [
-                report_row(), report_row(device_id="meter-2", indicator="indicator-2",
+                report_row(), report_row(device_id="1002", indicator="indicator-2",
                                          kind="HOT_WATER", value=8.125),
             ]}})) as post,
         ):
@@ -182,7 +189,7 @@ class WaterClientTests(unittest.IsolatedAsyncioTestCase):
         post.assert_called_once()
         self.assertEqual(post.call_args.args[0], REPORT_URL)
         self.assertEqual(post.call_args.kwargs["json"], {
-            "dateAt": "2026-03-15", "deviceIds": ["meter-1", "meter-2"], "metricTypes": [],
+            "dateAt": "2026-03-15", "deviceIds": [1001, 1002], "metricTypes": [],
         })
         self.assertFalse(post.call_args.kwargs["allow_redirects"])
         self.assertEqual(post.call_args.kwargs["headers"], {"Authorization": "Bearer mock-token"})
@@ -230,7 +237,7 @@ class WaterClientTests(unittest.IsolatedAsyncioTestCase):
 class WaterSensorTests(unittest.IsolatedAsyncioTestCase):
     def reading(self):
         return WaterReading(
-            device_id="meter-1", indicator_id="indicator-1", metric_type="COLD_WATER",
+            device_id="1001", indicator_id="indicator-1", metric_type="COLD_WATER",
             model="Mock meter", serial_number="SYNTHETIC-SERIAL",
             value=42.3754, synced_at="2026-03-15",
         )
@@ -239,7 +246,7 @@ class WaterSensorTests(unittest.IsolatedAsyncioTestCase):
         reading = self.reading()
         coordinator = SimpleNamespace(last_update_success=True, data={reading.key: reading})
         sensor = RTKeyWaterSensor(coordinator, entry(), reading)
-        self.assertEqual(sensor.unique_id, "test-entry:sensor:water:meter-1:indicator-1")
+        self.assertEqual(sensor.unique_id, "test-entry:sensor:water:1001:indicator-1")
         self.assertEqual(sensor.device_class, SensorDeviceClass.WATER)
         self.assertEqual(sensor.native_unit_of_measurement, UnitOfVolume.CUBIC_METERS)
         self.assertEqual(sensor.state_class, SensorStateClass.TOTAL_INCREASING)
@@ -294,4 +301,4 @@ class WaterSensorTests(unittest.IsolatedAsyncioTestCase):
         listener()
         add_entities.assert_called_once()
         self.assertEqual(add_entities.call_args.args[0][0].unique_id,
-                         "test-entry:sensor:water:meter-1:indicator-1")
+                         "test-entry:sensor:water:1001:indicator-1")
