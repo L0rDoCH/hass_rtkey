@@ -1,21 +1,25 @@
+"""Shared RT Key API client and integration lifecycle."""
+
 import asyncio
 import functools
-import json
+from io import BytesIO
 import logging
 import time
 from urllib.parse import urlparse
 
 import jwt
 import requests
-import voluptuous as vol
+from PIL import Image, UnidentifiedImageError
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from transliterate import translit
+import voluptuous as vol
 
 DOMAIN = "rtkey"
 
-PLATFORMS: list[str] = [Platform.IMAGE, Platform.CAMERA, Platform.SWITCH]
+PLATFORMS: list[Platform] = [Platform.IMAGE, Platform.CAMERA, Platform.SWITCH]
 
 CONF_NAME = "name"
 CONF_TOKEN = "token"
@@ -27,21 +31,116 @@ DATA_SCHEMA = {
 
 OPTIONS_SCHEMA = {
     vol.Required(CONF_TOKEN): str,
-    vol.Required(CONF_CAMERA_IMAGE_REFRESH_INTERVAL, default=2): int,
+    vol.Required(CONF_CAMERA_IMAGE_REFRESH_INTERVAL, default=2): vol.All(
+        int, vol.Range(min=1)
+    ),
 }
 
 _LOGGER = logging.getLogger(DOMAIN)
-_LOGGER.setLevel(logging.INFO)
 
 TOKEN_REFRESH_BUFFER = 300
-RATE_LIMIT_DELAY = 120  # each api query will repeated only after this delay
+RATE_LIMIT_DELAY = 120
+REQUEST_TIMEOUT = (5, 15)
+
+
+class RTKeyAPIError(HomeAssistantError):
+    """RT Key did not return a usable response."""
+
+
+def _check_json_result(payload):
+    """Reject explicit errors without assuming an undocumented success envelope."""
+    if payload is False:
+        raise RTKeyAPIError("RT Key returned a failed operation")
+    if not isinstance(payload, dict):
+        return
+    if (
+        payload.get("success") is False
+        or payload.get("ok") is False
+        or payload.get("error")
+        or payload.get("errors")
+        or payload.get("status") is False
+        or payload.get("data") is False
+        or payload.get("result") is False
+    ):
+        raise RTKeyAPIError("RT Key returned a failed operation")
+    status = payload.get("status")
+    if isinstance(status, str) and status.lower() in {
+        "error", "failed", "failure", "denied", "forbidden", "unauthorized"
+    }:
+        raise RTKeyAPIError("RT Key returned a failed operation")
+    for field in ("status", "code", "status_code"):
+        value = payload.get(field)
+        if isinstance(value, str) and value.isdigit():
+            value = int(value)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 400:
+            raise RTKeyAPIError("RT Key returned a failed operation")
+    if isinstance(payload.get("data"), dict):
+        _check_json_result(payload["data"])
+
+
+def _json_payload(response):
+    try:
+        payload = response.json()
+    except (ValueError, TypeError):
+        raise RTKeyAPIError("RT Key returned invalid JSON") from None
+    _check_json_result(payload)
+    return payload
+
+
+def _inventory_items(payload, item_key):
+    """Validate the list before replacing any cached inventory."""
+    try:
+        items = payload["data"][item_key]
+    except (KeyError, TypeError):
+        raise RTKeyAPIError("RT Key returned an invalid device list") from None
+    if not isinstance(items, list):
+        raise RTKeyAPIError("RT Key returned an invalid device list")
+    if any(not isinstance(item, dict) or not item.get("id") for item in items):
+        raise RTKeyAPIError("RT Key returned a device without an ID")
+    return items
+
+
+def _token_expiry(token):
+    try:
+        # The token is not used as authentication locally. Only read its expiry.
+        return int(jwt.decode(token, options={"verify_signature": False})["exp"])
+    except (jwt.PyJWTError, KeyError, TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _verified_image(response):
+    """Only return actual decodable image bytes, not a JSON/HTML error page."""
+    data = response.content
+    content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
+    if not data or (
+        content_type and not content_type.startswith("image/")
+        and content_type != "application/octet-stream"
+    ):
+        return None
+    try:
+        with Image.open(BytesIO(data)) as image:
+            image.load()
+            if image.format != "JPEG":
+                # Both HA entities expose JPEG content; keep that contract if
+                # RT Key returns a different valid bitmap format.
+                converted = BytesIO()
+                image.convert("RGB").save(converted, format="JPEG", quality=90)
+                return converted.getvalue()
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError,
+            Image.DecompressionBombError):
+        return None
+    return data
 
 
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
-    _LOGGER.info(["async_setup_entry", config_entry.data, config_entry.options])
-    hass.data[config_entry.entry_id] = {
-        "cameras_api": RTKeyCamerasApi(hass, config_entry)
-    }
+    api = RTKeyCamerasApi(hass, config_entry)
+    # transliterate lazily loads its language packs from disk.
+    await hass.async_add_executor_job(api.build_device_name, "Камера")
+    try:
+        await api.get_cameras_info()
+    except RTKeyAPIError as err:
+        raise ConfigEntryNotReady(str(err)) from None
+    hass.data[config_entry.entry_id] = {"cameras_api": api}
     await hass.config_entries.async_forward_entry_setups(config_entry, PLATFORMS)
     return True
 
@@ -49,6 +148,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
 async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
     res = await hass.config_entries.async_unload_platforms(config_entry, PLATFORMS)
     if res:
+        hass.data[config_entry.entry_id]["cameras_api"].close()
         del hass.data[config_entry.entry_id]
     return res
 
@@ -56,204 +156,239 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
 class RTKeyCamerasApi:
     def __init__(self, hass: HomeAssistant, config_entry: ConfigEntry) -> None:
         self.hass = hass
-        self.token = config_entry.options[CONF_TOKEN]
+        self.token = config_entry.options.get(CONF_TOKEN) or config_entry.data[CONF_TOKEN]
         self.config_entry_name = config_entry.data[CONF_NAME]
         self.lock = asyncio.Lock()
         self.cached_cameras_info = None
         self.cached_cameras_info_timestamp = None
+        self.camera_inventory_failed_at = None
         self.cached_camera_images = {}
+        self.camera_image_expirations = {}
+        self.closed = False
         self.cached_intercoms_info = None
-        self.cached_intercoms_info_timestamp = None
         self.cached_barriers_info = None
-        self.cached_barriers_info_timestamp = None
         self.camera_image_locks = {}
-        self.camera_image_tasks = {}
-        self.camera_image_refresh_interval = config_entry.options[
-            CONF_CAMERA_IMAGE_REFRESH_INTERVAL
-        ]
+        self.camera_image_refresh_interval = max(
+            1, int(config_entry.options.get(CONF_CAMERA_IMAGE_REFRESH_INTERVAL, 2))
+        )
+
+    async def _request(self, method, url, *, headers, allow_redirects=True):
+        """One bounded HTTP request. Never expose URLs, headers or response bodies."""
+        request = requests.get if method == "GET" else requests.post
+        try:
+            response = await self.hass.async_add_executor_job(
+                functools.partial(
+                    request, url, headers=headers,
+                    allow_redirects=allow_redirects, timeout=REQUEST_TIMEOUT,
+                )
+            )
+        except requests.exceptions.RequestException:
+            # requests' exception text may itself contain a bearer URL.
+            raise RTKeyAPIError(f"RT Key {method} request failed") from None
+        if not 200 <= response.status_code < 300:
+            raise RTKeyAPIError(f"RT Key {method} returned HTTP {response.status_code}")
+        return response
+
+    def _auth_headers(self):
+        return {"Authorization": f"Bearer {self.token}"}
 
     async def get_cameras_info(self) -> dict:
         async with self.lock:
-            if self.cached_cameras_info:
-                #_LOGGER.info("Using cached cameras info")
+            if self.cached_cameras_info is not None:
                 return self.cached_cameras_info
 
-            r = await self.hass.async_add_executor_job(
-                functools.partial(
-                    requests.get,
+            if (
+                self.camera_inventory_failed_at is not None
+                and time.monotonic() - self.camera_inventory_failed_at < RATE_LIMIT_DELAY
+            ):
+                raise RTKeyAPIError("RT Key camera inventory temporarily unavailable")
+
+            try:
+                response = await self._request(
+                    "GET",
                     "https://vc.key.rt.ru/api/v1/cameras?limit=100&offset=0",
-                    headers={"Authorization": f"Bearer {self.token}"},
-                    allow_redirects=True,
+                    headers=self._auth_headers(),
                 )
-            )
-            #_LOGGER.info(r)
-            #_LOGGER.info(r.content)
+                payload = _json_payload(response)
+                items = _inventory_items(payload, "items")
+                seen = set()
+                cameras = []
+                for item in items:
+                    camera_id = str(item["id"])
+                    if camera_id in seen:
+                        continue
+                    seen.add(camera_id)
+                    camera = dict(item, id=camera_id)
+                    if not isinstance(camera.get("title"), str):
+                        raise RTKeyAPIError("RT Key returned a camera without a name")
+                    for name in ("screenshot_token", "streamer_token"):
+                        camera[name + "_exp"] = _token_expiry(camera.get(name))
+                    cameras.append(camera)
 
-            self.cached_cameras_info = json.loads(r.content)
-            self.cached_cameras_info_timestamp = int(time.time())
+            except RTKeyAPIError:
+                self.camera_inventory_failed_at = time.monotonic()
+                raise
+            self.camera_inventory_failed_at = None
 
-            for camera_info in self.cached_cameras_info["data"]["items"]:
-                decoded_screenshot_token = jwt.decode(
-                    camera_info["screenshot_token"], options={"verify_signature": False}
-                )
-                camera_info["screenshot_token_exp"] = decoded_screenshot_token["exp"]
-
-                decoded_streamer_token = jwt.decode(
-                    camera_info["streamer_token"], options={"verify_signature": False}
-                )
-                camera_info["streamer_token_exp"] = decoded_streamer_token["exp"]
-
-                camera_id = camera_info["id"]
-                if camera_id not in self.cached_camera_images:
-                    self.cached_camera_images[camera_id] = None
-                if camera_id not in self.camera_image_locks:
-                    self.camera_image_locks[camera_id] = asyncio.Lock()
-
-            return self.cached_cameras_info
+            # Do not publish a partially parsed or failed response.
+            payload = {**payload, "data": {**payload["data"], "items": cameras}}
+            self.cached_cameras_info = payload
+            self.cached_cameras_info_timestamp = time.monotonic()
+            return payload
 
     async def clear_cached_cameras_info(self) -> None:
         async with self.lock:
-            if self.cached_cameras_info:
-                now = int(time.time())
-                if (now - self.cached_cameras_info_timestamp) > RATE_LIMIT_DELAY:
-                    self.cached_cameras_info = None
-                    self.cached_cameras_info_timestamp = None
+            if (
+                self.cached_cameras_info is not None
+                and time.monotonic() - self.cached_cameras_info_timestamp >= RATE_LIMIT_DELAY
+            ):
+                self.cached_cameras_info = None
+                self.cached_cameras_info_timestamp = None
 
     async def get_camera_info(self, camera_id: str) -> dict | None:
         cameras_info = await self.get_cameras_info()
-        for camera_info in cameras_info["data"]["items"]:
-            if camera_info["id"] == camera_id:
-                return camera_info
-        return None
+        return next(
+            (item for item in cameras_info["data"]["items"] if item["id"] == str(camera_id)),
+            None,
+        )
+
+    async def _camera_with_token(self, camera_id, token_name):
+        camera = await self.get_camera_info(camera_id)
+        now = int(time.time())
+        if camera and camera[token_name + "_exp"] - now < TOKEN_REFRESH_BUFFER:
+            await self.clear_cached_cameras_info()
+            camera = await self.get_camera_info(camera_id)
+        if not camera or camera[token_name + "_exp"] <= int(time.time()):
+            return None
+        return camera
 
     async def get_camera_image(self, camera_id: str) -> bytes | None:
-        camera_info = await self.get_camera_info(camera_id)
+        camera_id = str(camera_id)
+        # One request per camera during a cache interval, even if both entities
+        # (camera and image) request the same image simultaneously.
+        async with self.camera_image_locks.setdefault(camera_id, asyncio.Lock()):
+            if self.closed:
+                return None
+            cached = self.cached_camera_images.get(camera_id)
+            if cached and time.monotonic() < cached[0]:
+                return cached[1]
+            self.cached_camera_images.pop(camera_id, None)
+            old_expiration = self.camera_image_expirations.pop(camera_id, None)
+            if old_expiration is not None:
+                old_expiration.cancel()
 
-        now = int(time.time())
-        if (
-            camera_info
-            and (camera_info["screenshot_token_exp"] - now) < TOKEN_REFRESH_BUFFER
-        ):
-            await self.clear_cached_cameras_info()
-            camera_info = await self.get_camera_info(camera_id)
-
-        if not camera_info:
-            return None
-
-        async with self.camera_image_locks[camera_id]:
-            if self.cached_camera_images[camera_id]:
-                _LOGGER.info("Using cached image for camera %s", camera_id)
-                return self.cached_camera_images[camera_id]
-
-            size = "medium"
-            url = camera_info["screenshot_url_template"].format(
-                timestamp=now, size=size, cdn_token=camera_info["screenshot_token"]
-            )
-            _LOGGER.info("Fetching %s", url)
-            r = await self.hass.async_add_executor_job(
-                functools.partial(
-                    requests.get,
-                    url,
-                    allow_redirects=True,
-                    headers={"X-UTOKEN": camera_info["user_token"]},
+            try:
+                camera = await self._camera_with_token(camera_id, "screenshot_token")
+                if not camera:
+                    return None
+                url = camera["screenshot_url_template"].format(
+                    timestamp=int(time.time()), size="large",
+                    cdn_token=camera["screenshot_token"],
                 )
-            )
-            _LOGGER.info(r)
-            _LOGGER.info(url)
-
-            self.cached_camera_images[camera_id] = r.content
-            self.camera_image_tasks[camera_id] = asyncio.create_task(
-                self.clear_cached_camera_image(
-                    camera_id, self.camera_image_refresh_interval
+                response = await self._request(
+                    "GET", url, headers={"X-UTOKEN": camera["user_token"]}
                 )
-            )
+                image = await self.hass.async_add_executor_job(_verified_image, response)
+            except (RTKeyAPIError, KeyError, TypeError, ValueError):
+                _LOGGER.debug("Could not retrieve RT Key camera image")
+                return None
 
-            return r.content
+            if image is None:
+                _LOGGER.debug("RT Key camera returned no valid image")
+                return None
+
+            if not self.closed:
+                cached = (time.monotonic() + self.camera_image_refresh_interval, image)
+                self.cached_camera_images[camera_id] = cached
+                self.camera_image_expirations[camera_id] = (
+                    asyncio.get_running_loop().call_later(
+                        self.camera_image_refresh_interval,
+                        self._expire_camera_image, camera_id, cached,
+                    )
+                )
+            return image
+
+    def _expire_camera_image(self, camera_id, cached):
+        # A previous timer must not remove a newer image.
+        if self.cached_camera_images.get(camera_id) is cached:
+            self.cached_camera_images.pop(camera_id, None)
+            self.camera_image_expirations.pop(camera_id, None)
+
+    def close(self):
+        self.closed = True
+        for timer in self.camera_image_expirations.values():
+            timer.cancel()
+        self.camera_image_expirations.clear()
+        self.cached_camera_images.clear()
 
     async def get_camera_stream_url(self, camera_id: str) -> str | None:
-        camera_info = await self.get_camera_info(camera_id)
-
-        now = int(time.time())
-        if (
-            camera_info
-            and (camera_info["streamer_token_exp"] - now) < TOKEN_REFRESH_BUFFER
-        ):
-            await self.clear_cached_cameras_info()
-            camera_info = await self.get_camera_info(camera_id)
-
-        if not camera_info:
+        try:
+            camera = await self._camera_with_token(camera_id, "streamer_token")
+            if not camera:
+                return None
+            camera_netloc = urlparse(camera["streamer_url"]).netloc
+            if not camera_netloc:
+                return None
+            streamer_token = camera["streamer_token"]
+        except (RTKeyAPIError, KeyError, TypeError, ValueError):
+            _LOGGER.debug("Could not retrieve RT Key camera stream")
             return None
-
-        camera_netloc = urlparse(camera_info["streamer_url"]).netloc
-        streamer_token = camera_info["streamer_token"]
-        return f"https://{camera_netloc}/stream/{camera_id}/live.mp4?mp4-fragment-length=0.5&mp4-use-speed=0&mp4-afiller=1&token={streamer_token}"
-
-    async def clear_cached_camera_image(self, camera_id: str, ttl: int) -> None:
-        await asyncio.sleep(ttl)
-        async with self.camera_image_locks[camera_id]:
-            self.cached_camera_images[camera_id] = None
-        _LOGGER.info("Deleted cached image for camera %s", camera_id)
+        return (
+            f"https://{camera_netloc}/stream/{camera_id}/live.mp4"
+            f"?mp4-fragment-length=0.5&mp4-use-speed=0&mp4-afiller=1"
+            f"&token={streamer_token}"
+        )
 
     def build_device_name(self, device_title) -> str:
-        device_name = device_title.lower()
-        device_name = f"{self.config_entry_name} {device_name}"
-        device_name = translit(device_name, "ru", reversed=True)
-        return device_name.capitalize()
+        device_name = f"{self.config_entry_name} {device_title.lower()}"
+        return translit(device_name, "ru", reversed=True).capitalize()
+
+    async def _get_controls(self, kind, cache_name):
+        async with self.lock:
+            cached = getattr(self, cache_name)
+            if cached is not None:
+                return cached
+            response = await self._request(
+                "GET", f"https://household.key.rt.ru/api/v2/app/devices/{kind}",
+                headers=self._auth_headers(),
+            )
+            payload = _json_payload(response)
+            items = _inventory_items(payload, "devices")
+            seen = set()
+            devices = []
+            for item in items:
+                remote_id = str(item["id"])
+                if remote_id in seen:
+                    continue
+                seen.add(remote_id)
+                device = dict(item, id=remote_id)
+                if device.get("camera_id"):
+                    device["camera_id"] = str(device["camera_id"])
+                devices.append(device)
+            payload = {**payload, "data": {**payload["data"], "devices": devices}}
+            setattr(self, cache_name, payload)
+            return payload
 
     async def get_intercoms_info(self) -> dict:
-        async with self.lock:
-            if self.cached_intercoms_info:
-                _LOGGER.info("Using cached intercoms info")
-                return self.cached_intercoms_info
-
-            r = await self.hass.async_add_executor_job(
-                functools.partial(
-                    requests.get,
-                    "https://household.key.rt.ru/api/v2/app/devices/intercom",
-                    headers={"Authorization": f"Bearer {self.token}"},
-                    allow_redirects=True,
-                )
-            )
-            _LOGGER.info(r)
-            _LOGGER.info(r.content)
-
-            self.cached_intercoms_info = json.loads(r.content)
-            self.cached_intercoms_info_timestamp = int(time.time())
-
-            return self.cached_intercoms_info
+        return await self._get_controls("intercom", "cached_intercoms_info")
 
     async def get_barriers_info(self) -> dict:
-        async with self.lock:
-            if self.cached_barriers_info:
-                _LOGGER.info("Using cached barriers info")
-                return self.cached_barriers_info
-
-            r = await self.hass.async_add_executor_job(
-                functools.partial(
-                    requests.get,
-                    "https://household.key.rt.ru/api/v2/app/devices/barrier",
-                    headers={"Authorization": f"Bearer {self.token}"},
-                    allow_redirects=True,
-                )
-            )
-            _LOGGER.info(r)
-            _LOGGER.info(r.content)
-
-            self.cached_barriers_info = json.loads(r.content)
-            self.cached_barriers_info_timestamp = int(time.time())
-
-            return self.cached_barriers_info
+        return await self._get_controls("barrier", "cached_barriers_info")
 
     async def open_intercom(self, intercom_id) -> None:
         async with self.lock:
-            url = f"https://household.key.rt.ru/api/v2/app/devices/{intercom_id}/open"
-            _LOGGER.info("Fetching %s", url)
-            r = await self.hass.async_add_executor_job(
-                functools.partial(
-                    requests.post,
-                    url,
-                    allow_redirects=True,
-                    headers={"Authorization": f"Bearer {self.token}"},
-                )
+            # An open command is not idempotent. Do not retry it, and do not
+            # follow redirects that could resend the POST to another endpoint.
+            response = await self._request(
+                "POST",
+                f"https://household.key.rt.ru/api/v2/app/devices/{intercom_id}/open",
+                headers=self._auth_headers(),
+                allow_redirects=False,
             )
-            _LOGGER.info(r)
+            if response.content:
+                # A non-empty body must be valid JSON and must not report failure.
+                payload = _json_payload(response)
+                if payload is not None and payload is not True and not isinstance(payload, dict):
+                    # An unexpected scalar or list is not proof of acceptance.
+                    # Surface the unknown outcome without retrying the command.
+                    raise RTKeyAPIError("RT Key returned an unrecognized open response")
